@@ -155,3 +155,10 @@ tbody tr.clickable:hover { background: var(--accent-soft); }
 }
 .toast.show { opacity: 1; }
 .toast.err { background: var(--crit); }
+
+.charts-section { display: grid; gap: 10px; }
+.charts-head { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 8px; }
+.charts-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+@media (max-width: 980px) { .charts-grid { grid-template-columns: 1fr; } }
+.chart-card { padding: 12px 14px; }
+.chart-wrap { position: relative; height: 220px; width: 100%; }

@@ -65,6 +65,36 @@ class SettingsUpdate(BaseModel):
     decision_rules: dict[str, Any] | None = None
 
 
+class SingleBloodIn(BaseModel):
+    eid: str
+    sampled_date: str
+    pcv_pct: float
+    fec_epg: int | None = 800
+    famacha: int | None = 3
+    hb_g_l: float | None = None
+    alb_g_l: float | None = None
+    tp_g_l: float | None = None
+    eos_pct: float | None = None
+    comment: str = "live_ui_entry"
+
+
+class DailyWeatherIn(BaseModel):
+    date: str
+    t_mean: float
+    precip_mm: float = 0.0
+    soil_moist_pct: float = 30.0
+    rh_pct: float = 78.0
+
+
+class GrazingMoveIn(BaseModel):
+    group_id: str = "G1"
+    paddock_id: str
+    in_date: str
+    out_date: str
+    head_count: int = 30
+    entry_height_cm: float | None = None
+
+
 @app.get("/")
 def serve_index():
     index_path = WEB_DIR / "index.html"
@@ -604,7 +634,268 @@ def post_grass_measurement(item: GrassMeasurementIn):
             """,
             (r["measure_id"], r["date_utc"], r["pasture_id"], r["paddock_id"], r["lat"], r["lon"], r["height_cm"], r["method"], r["operator"], r["note"], r["lon"], r["lat"]),
         )
-    return {"accepted": 1, "measure_id": accepted[0]["measure_id"]}
+        pipe_res = compute_cell_and_animal_days(conn)
+        decs = generate_decisions(conn)
+    return {"accepted": 1, "measure_id": accepted[0]["measure_id"], "recomputed": pipe_res, "decisions_evaluated": len(decs)}
+
+
+@app.post("/api/blood-sample")
+def post_single_blood_sample(body: SingleBloodIn):
+    sample_id = f"BL-LIVE-{body.sampled_date}-{body.eid[-4:]}-{int(datetime.now(timezone.utc).timestamp()) % 10000}"
+    hb = body.hb_g_l if body.hb_g_l is not None else round(body.pcv_pct * 3.35, 1)
+    raw_row = {
+        "sample_id": sample_id,
+        "eid": body.eid,
+        "sampled_utc": f"{body.sampled_date}T08:00:00Z",
+        "reported_utc": f"{body.sampled_date}T12:00:00Z",
+        "lab_id": "LIVE-UI",
+        "pcv_pct": str(body.pcv_pct),
+        "hb_g_l": str(hb),
+        "eos_pct": str(body.eos_pct) if body.eos_pct is not None else "4.5",
+        "tp_g_l": str(body.tp_g_l) if body.tp_g_l is not None else "62.0",
+        "alb_g_l": str(body.alb_g_l) if body.alb_g_l is not None else "26.0",
+        "famacha": str(body.famacha) if body.famacha is not None else "",
+        "fec_epg": str(body.fec_epg) if body.fec_epg is not None else "",
+        "comment": body.comment,
+    }
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT eid FROM animal")
+            known_eids = {r["eid"] for r in cur.fetchall()}
+        accepted, errors = validate_blood_rows([raw_row], known_eids)
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO ingestion_audit (dataset_type, filename, total_rows, accepted_rows, rejected_rows, errors_json)
+                VALUES ('blood_samples', 'live_single_entry', 1, %s, %s, %s::jsonb)
+                """,
+                (len(accepted), len(errors), json.dumps(errors)),
+            )
+            if not accepted:
+                raise HTTPException(status_code=422, detail={"errors": errors})
+            cur.execute(
+                """
+                INSERT INTO blood_sample (
+                    sample_id, eid, sampled_at, reported_at, lab_id,
+                    pcv_pct, hb_g_l, eos_pct, tp_g_l, alb_g_l, famacha, fec_epg, comment
+                ) VALUES (
+                    %(sample_id)s, %(eid)s, %(sampled_at)s, %(reported_at)s, %(lab_id)s,
+                    %(pcv_pct)s, %(hb_g_l)s, %(eos_pct)s, %(tp_g_l)s, %(alb_g_l)s, %(famacha)s, %(fec_epg)s, %(comment)s
+                )
+                """,
+                accepted[0],
+            )
+        scored = score_blood_samples(conn, [sample_id])
+        decs = generate_decisions(conn, ref_date=accepted[0]["sampled_at"].date())
+    return {"accepted": 1, "sample": scored[0] if scored else None, "decisions_evaluated": len(decs)}
+
+
+@app.post("/api/weather")
+def post_daily_weather(body: DailyWeatherIn):
+    errors = []
+    try:
+        d = date.fromisoformat(body.date)
+    except ValueError:
+        errors.append({"row": 1, "field": "date", "message": "Invalid ISO date"})
+        d = None
+    if not (-30.0 <= body.t_mean <= 45.0):
+        errors.append({"row": 1, "field": "t_mean", "message": "t_mean must be in [-30, 45]"})
+    if not (0.0 <= body.precip_mm <= 200.0):
+        errors.append({"row": 1, "field": "precip_mm", "message": "precip_mm must be in [0, 200]"})
+    if not (5.0 <= body.soil_moist_pct <= 70.0):
+        errors.append({"row": 1, "field": "soil_moist_pct", "message": "soil_moist_pct must be in [5, 70]"})
+    if not (10.0 <= body.rh_pct <= 100.0):
+        errors.append({"row": 1, "field": "rh_pct", "message": "rh_pct must be in [10, 100]"})
+
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO ingestion_audit (dataset_type, filename, total_rows, accepted_rows, rejected_rows, errors_json)
+                VALUES ('weather', 'live_weather_entry', 1, %s, %s, %s::jsonb)
+                """,
+                (0 if errors else 1, 1 if errors else 0, json.dumps(errors)),
+            )
+            if errors:
+                raise HTTPException(status_code=422, detail={"errors": errors})
+
+            hourly_rows = []
+            for h in range(24):
+                ts = datetime(d.year, d.month, d.day, h, 0, tzinfo=timezone.utc)
+                rain_h = round(body.precip_mm / 4.0, 2) if (body.precip_mm > 0 and 4 <= h < 8) else 0.0
+                hourly_rows.append(("WS-PA1", ts, body.t_mean, body.rh_pct, rain_h, 2.2, 220.0, 30.0 if body.precip_mm > 0 else 5.0, body.soil_moist_pct, body.t_mean - 1.0))
+            cur.executemany(
+                """
+                INSERT INTO weather_hourly (station_id, ts_utc, t_air_c, rh_pct, precip_mm, wind_ms, solar_wm2, leaf_wet_min, soil_moist_10cm_pct, soil_t_10cm_c)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (station_id, ts_utc) DO UPDATE SET
+                    t_air_c = EXCLUDED.t_air_c, rh_pct = EXCLUDED.rh_pct,
+                    precip_mm = EXCLUDED.precip_mm, soil_moist_10cm_pct = EXCLUDED.soil_moist_10cm_pct
+                """,
+                hourly_rows,
+            )
+        pipe_res = compute_cell_and_animal_days(conn)
+        decs = generate_decisions(conn, ref_date=d)
+    return {"accepted": 1, "date": body.date, "recomputed": pipe_res, "decisions_evaluated": len(decs)}
+
+
+@app.post("/api/grazing-move")
+def post_grazing_move(body: GrazingMoveIn):
+    gid = f"GR-LIVE-{int(datetime.now(timezone.utc).timestamp()) % 100000}"
+    raw_row = {
+        "grazing_id": gid,
+        "group_id": body.group_id,
+        "pasture_id": "PA1",
+        "paddock_id": body.paddock_id,
+        "in_utc": f"{body.in_date}T06:00:00Z",
+        "out_utc": f"{body.out_date}T18:00:00Z",
+        "head_count": str(body.head_count),
+        "entry_height_cm": str(body.entry_height_cm) if body.entry_height_cm is not None else "",
+        "exit_height_cm": "",
+    }
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT paddock_id FROM paddock")
+            known_pads = {r["paddock_id"] for r in cur.fetchall()}
+        accepted, errors = validate_grazing_rows([raw_row], known_pads)
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO ingestion_audit (dataset_type, filename, total_rows, accepted_rows, rejected_rows, errors_json)
+                VALUES ('grazing_log', 'live_grazing_move', 1, %s, %s, %s::jsonb)
+                """,
+                (len(accepted), len(errors), json.dumps(errors)),
+            )
+            if not accepted:
+                raise HTTPException(status_code=422, detail={"errors": errors})
+            cur.execute(
+                """
+                INSERT INTO grazing_log (grazing_id, group_id, pasture_id, paddock_id, period, head_count, entry_height_cm, exit_height_cm)
+                VALUES (%(grazing_id)s, %(group_id)s, %(pasture_id)s, %(paddock_id)s, tstzrange(%(in_utc)s, %(out_utc)s), %(head_count)s, %(entry_height_cm)s, %(exit_height_cm)s)
+                """,
+                accepted[0],
+            )
+        pipe_res = compute_cell_and_animal_days(conn)
+        decs = generate_decisions(conn)
+    return {"accepted": 1, "grazing_id": gid, "recomputed": pipe_res, "decisions_evaluated": len(decs)}
+
+
+@app.get("/api/analytics/timeseries")
+def api_analytics_timeseries(target_date: date | None = Query(default=None, alias="date")):
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            if target_date is None:
+                cur.execute("SELECT MAX(date) AS max_d FROM cell_day")
+                target_date = cur.fetchone()["max_d"]
+
+            cur.execute(
+                """
+                SELECT date, ROUND(t_mean::numeric, 1) AS t_mean, ROUND(precip_sum::numeric, 1) AS precip_sum,
+                       ROUND(soil_moist_mean::numeric, 1) AS soil_moist_mean, ROUND(gdd::numeric, 1) AS gdd
+                FROM weather_daily
+                ORDER BY date ASC
+                """
+            )
+            weather = [
+                {
+                    "date": r["date"].isoformat(),
+                    "t_mean": float(r["t_mean"] or 0),
+                    "precip_sum": float(r["precip_sum"] or 0),
+                    "soil_moist_mean": float(r["soil_moist_mean"] or 0),
+                    "gdd": float(r["gdd"] or 0),
+                }
+                for r in cur.fetchall()
+            ]
+
+            cur.execute(
+                """
+                SELECT
+                    date,
+                    ROUND(AVG(h_med_cm)::numeric, 2) AS mean_h_cm,
+                    ROUND((PERCENTILE_CONT(0.8) WITHIN GROUP (ORDER BY risk_score))::numeric, 3) AS p80_risk,
+                    ROUND((PERCENTILE_CONT(0.8) WITHIN GROUP (ORDER BY risk_7d_score))::numeric, 3) AS p80_7d_risk,
+                    ROUND(AVG(CASE WHEN risk_class = 'high' THEN 100.0 ELSE 0.0 END)::numeric, 1) AS high_risk_pct
+                FROM cell_day
+                GROUP BY date
+                ORDER BY date ASC
+                """
+            )
+            pasture_daily = [
+                {
+                    "date": r["date"].isoformat(),
+                    "mean_h_cm": float(r["mean_h_cm"] or 0),
+                    "p80_risk": float(r["p80_risk"] or 0),
+                    "p80_7d_risk": float(r["p80_7d_risk"] or 0),
+                    "high_risk_pct": float(r["high_risk_pct"] or 0),
+                }
+                for r in cur.fetchall()
+            ]
+
+            cur.execute(
+                """
+                SELECT
+                    sampled_at::date AS sdate,
+                    COUNT(*) AS n,
+                    ROUND(AVG(pcv_pct)::numeric, 1) AS pcv_mean,
+                    ROUND((PERCENTILE_CONT(0.1) WITHIN GROUP (ORDER BY pcv_pct))::numeric, 1) AS pcv_p10,
+                    ROUND(AVG(fec_epg)::numeric, 0) AS fec_mean,
+                    SUM(CASE WHEN category IN ('action', 'critical') THEN 1 ELSE 0 END) AS flagged_count
+                FROM blood_sample
+                WHERE pcv_pct IS NOT NULL
+                GROUP BY sampled_at::date
+                ORDER BY sdate ASC
+                """
+            )
+            blood_rounds = [
+                {
+                    "date": r["sdate"].isoformat(),
+                    "n": r["n"],
+                    "pcv_mean": float(r["pcv_mean"] or 0),
+                    "pcv_p10": float(r["pcv_p10"] or 0),
+                    "fec_mean": int(r["fec_mean"] or 0),
+                    "flagged_count": int(r["flagged_count"] or 0),
+                }
+                for r in cur.fetchall()
+            ]
+
+            paddock_snapshot = []
+            if target_date:
+                cur.execute(
+                    """
+                    SELECT
+                        paddock_id,
+                        ROUND((PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY h_med_cm))::numeric, 2) AS h_med_cm,
+                        ROUND((PERCENTILE_CONT(0.8) WITHIN GROUP (ORDER BY risk_score) * 100)::numeric, 1) AS risk_p80_pct,
+                        ROUND((PERCENTILE_CONT(0.8) WITHIN GROUP (ORDER BY risk_7d_score) * 100)::numeric, 1) AS risk_7d_p80_pct,
+                        ROUND(AVG(CASE WHEN risk_class = 'high' THEN 100.0 ELSE 0.0 END)::numeric, 1) AS share_high_pct
+                    FROM cell_day
+                    WHERE date = %s AND paddock_id IS NOT NULL
+                    GROUP BY paddock_id
+                    ORDER BY paddock_id ASC
+                    """,
+                    (target_date,),
+                )
+                paddock_snapshot = [
+                    {
+                        "paddock_id": r["paddock_id"],
+                        "h_med_cm": float(r["h_med_cm"] or 0),
+                        "risk_p80_pct": float(r["risk_p80_pct"] or 0),
+                        "risk_7d_p80_pct": float(r["risk_7d_p80_pct"] or 0),
+                        "share_high_pct": float(r["share_high_pct"] or 0),
+                    }
+                    for r in cur.fetchall()
+                ]
+
+        hyp = run_hypothesis_test(conn)
+
+    return {
+        "selected_date": target_date.isoformat() if target_date else None,
+        "weather": weather,
+        "pasture_daily": pasture_daily,
+        "blood_rounds": blood_rounds,
+        "paddock_snapshot": paddock_snapshot,
+        "hypothesis": hyp,
+    }
 
 
 @app.post("/grazing-log")

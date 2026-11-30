@@ -16,6 +16,7 @@
     selectedFlightId: null,
     selectedDate: null,
     toastTimer: null,
+    charts: {},
   };
 
   function showToast(msg, isError = false) {
@@ -355,7 +356,7 @@
     }
     updateMapSources();
 
-    await Promise.all([loadDecisions(), loadFlock(), loadAudit(), loadHypothesis(), loadSettings(), loadCloudInspect()]);
+    await Promise.all([loadDecisions(), loadFlock(), loadAudit(), loadHypothesis(), loadSettings(), loadCloudInspect(), loadAnalytics()]);
   }
 
   async function loadDecisions() {
@@ -431,6 +432,15 @@
     const data = await api('/api/animals');
     state.animals = data.animals || [];
     renderFlockTable();
+    const sel = $('sbEid');
+    if (sel && !sel.options.length && state.animals.length) {
+      state.animals.forEach((a) => {
+        const o = document.createElement('option');
+        o.value = a.eid;
+        o.textContent = `${a.visual_id} (${a.category || 'normal'}, PCV ${a.pcv_pct ?? '-'}%)`;
+        sel.appendChild(o);
+      });
+    }
   }
 
   function renderFlockTable() {
@@ -552,6 +562,183 @@
     $('cfg_rhigh').value = cfg.risk_model.risk_high;
     $('cfg_pcvact').value = cfg.sheep_scoring.pcv_action;
     $('cfg_mode').value = cfg.sheep_scoring.rule_mode;
+  }
+
+  function upsertChart(canvasId, config) {
+    if (typeof Chart === 'undefined') return;
+    const cv = $(canvasId);
+    if (!cv) return;
+    if (state.charts[canvasId]) {
+      const ch = state.charts[canvasId];
+      ch.data = config.data;
+      ch.options = config.options;
+      ch.update();
+    } else {
+      state.charts[canvasId] = new Chart(cv.getContext('2d'), config);
+    }
+  }
+
+  async function loadAnalytics() {
+    const qDate = state.selectedDate ? `?date=${state.selectedDate}` : '';
+    const d = await api(`/api/analytics/timeseries${qDate}`);
+
+    // 1. Flock PCV % (Mean & P10 + Action/Critical threshold lines)
+    const br = d.blood_rounds || [];
+    const brLabels = br.map((r) => r.date);
+    upsertChart('chPcv', {
+      type: 'line',
+      data: {
+        labels: brLabels,
+        datasets: [
+          { label: 'Mean PCV %', data: br.map((r) => r.pcv_mean), borderColor: '#1f6f5b', backgroundColor: 'rgba(31,111,91,0.12)', tension: 0.25, borderWidth: 2.5, pointRadius: 4 },
+          { label: '10th Percentile PCV %', data: br.map((r) => r.pcv_p10), borderColor: '#c28112', borderDash: [5, 4], tension: 0.25, borderWidth: 2, pointRadius: 3 },
+          { label: 'Action 19%', data: brLabels.map(() => 19), borderColor: '#c43b2d', borderDash: [3, 3], borderWidth: 1.5, pointRadius: 0 },
+          { label: 'Critical 15%', data: brLabels.map(() => 15), borderColor: '#7d150e', borderDash: [2, 4], borderWidth: 1.2, pointRadius: 0 },
+        ],
+      },
+      options: {
+        responsive: true, maintainAspectRatio: false,
+        plugins: { legend: { position: 'bottom', labels: { boxWidth: 12, font: { size: 11 } } } },
+        scales: { y: { min: 10, max: 35, title: { display: true, text: 'PCV %' } } },
+      },
+    });
+
+    // 2. Mean FEC & Flagged Sheep
+    upsertChart('chFec', {
+      type: 'bar',
+      data: {
+        labels: brLabels,
+        datasets: [
+          { type: 'line', label: 'Mean FEC (EPG)', data: br.map((r) => r.fec_mean), borderColor: '#7c4d2b', backgroundColor: '#7c4d2b', yAxisID: 'y', tension: 0.25, borderWidth: 2.5 },
+          { type: 'bar', label: 'Flagged Sheep (Action/Critical)', data: br.map((r) => r.flagged_count), backgroundColor: 'rgba(196,59,45,0.55)', yAxisID: 'y1' },
+        ],
+      },
+      options: {
+        responsive: true, maintainAspectRatio: false,
+        plugins: { legend: { position: 'bottom', labels: { boxWidth: 12, font: { size: 11 } } } },
+        scales: {
+          y: { position: 'left', beginAtZero: true, title: { display: true, text: 'EPG' } },
+          y1: { position: 'right', beginAtZero: true, grid: { drawOnChartArea: false }, title: { display: true, text: 'Sheep' } },
+        },
+      },
+    });
+
+    // 3. Weather & Soil Moisture (TimescaleDB Daily)
+    const w = d.weather || [];
+    const wLabels = w.map((r) => r.date.slice(5));
+    upsertChart('chWeather', {
+      type: 'bar',
+      data: {
+        labels: wLabels,
+        datasets: [
+          { type: 'line', label: 'Temp (°C)', data: w.map((r) => r.t_mean), borderColor: '#c28112', borderWidth: 2, pointRadius: 1, yAxisID: 'y', tension: 0.2 },
+          { type: 'line', label: 'Soil Moisture (%)', data: w.map((r) => r.soil_moist_mean), borderColor: '#1f6f5b', borderWidth: 1.8, pointRadius: 1, yAxisID: 'y', tension: 0.2 },
+          { type: 'bar', label: 'Rain (mm)', data: w.map((r) => r.precip_sum), backgroundColor: 'rgba(47,127,193,0.55)', yAxisID: 'y1' },
+        ],
+      },
+      options: {
+        responsive: true, maintainAspectRatio: false,
+        plugins: { legend: { position: 'bottom', labels: { boxWidth: 12, font: { size: 11 } } } },
+        scales: {
+          x: { ticks: { maxTicksLimit: 10 } },
+          y: { position: 'left', title: { display: true, text: '°C / %' } },
+          y1: { position: 'right', beginAtZero: true, grid: { drawOnChartArea: false }, title: { display: true, text: 'mm' } },
+        },
+      },
+    });
+
+    // 4. Pasture Risk (p80 & +7d Forecast) vs Mean Grass Height
+    const pd = d.pasture_daily || [];
+    const pdLabels = pd.map((r) => r.date.slice(5));
+    upsertChart('chPasture', {
+      type: 'line',
+      data: {
+        labels: pdLabels,
+        datasets: [
+          { label: 'Risk p80 (%)', data: pd.map((r) => +(r.p80_risk * 100).toFixed(1)), borderColor: '#c43b2d', borderWidth: 2, pointRadius: 1, yAxisID: 'y', tension: 0.2 },
+          { label: '7-Day Forecast p80 (%)', data: pd.map((r) => +(r.p80_7d_risk * 100).toFixed(1)), borderColor: '#c28112', borderDash: [4, 3], borderWidth: 1.8, pointRadius: 0, yAxisID: 'y', tension: 0.2 },
+          { label: 'Mean Grass Height (cm)', data: pd.map((r) => r.mean_h_cm), borderColor: '#2f8a4c', borderWidth: 2.2, pointRadius: 1, yAxisID: 'y1', tension: 0.2 },
+        ],
+      },
+      options: {
+        responsive: true, maintainAspectRatio: false,
+        plugins: { legend: { position: 'bottom', labels: { boxWidth: 12, font: { size: 11 } } } },
+        scales: {
+          x: { ticks: { maxTicksLimit: 10 } },
+          y: { position: 'left', min: 0, max: 100, title: { display: true, text: 'Risk %' } },
+          y1: { position: 'right', min: 0, max: 18, grid: { drawOnChartArea: false }, title: { display: true, text: 'cm' } },
+        },
+      },
+    });
+
+    // 5. Paddock Comparison (Selected Date)
+    const ps = d.paddock_snapshot || [];
+    upsertChart('chPaddocks', {
+      type: 'bar',
+      data: {
+        labels: ps.map((r) => r.paddock_id),
+        datasets: [
+          { label: 'Median Grass (cm)', data: ps.map((r) => r.h_med_cm), backgroundColor: '#2f8a4c', yAxisID: 'y1' },
+          { label: 'Risk p80 (%)', data: ps.map((r) => r.risk_p80_pct), backgroundColor: '#c43b2d', yAxisID: 'y' },
+          { label: '7d Forecast p80 (%)', data: ps.map((r) => r.risk_7d_p80_pct), backgroundColor: '#c28112', yAxisID: 'y' },
+        ],
+      },
+      options: {
+        responsive: true, maintainAspectRatio: false,
+        plugins: { legend: { position: 'bottom', labels: { boxWidth: 12, font: { size: 11 } } } },
+        scales: {
+          y: { position: 'left', min: 0, max: 100, title: { display: true, text: 'Risk %' } },
+          y1: { position: 'right', min: 0, max: 20, grid: { drawOnChartArea: false }, title: { display: true, text: 'cm' } },
+        },
+      },
+    });
+
+    // 6. Spec 4.3 Linear Regression: ShortGrassDays vs delta_PCV
+    const hyp = d.hypothesis || {};
+    const pts = (hyp.points || []).map((p) => ({ x: p.short_grass_days, y: p.delta_pcv }));
+    const fit = hyp.linear_fit;
+    let linePts = [];
+    if (fit && pts.length) {
+      const xs = pts.map((p) => p.x);
+      const minX = Math.min(...xs);
+      const maxX = Math.max(...xs);
+      const x1 = minX === maxX ? Math.max(0, minX - 1) : minX;
+      const x2 = minX === maxX ? maxX + 1 : maxX;
+      linePts = [
+        { x: x1, y: +(fit.slope * x1 + fit.intercept).toFixed(2) },
+        { x: x2, y: +(fit.slope * x2 + fit.intercept).toFixed(2) },
+      ];
+    }
+    upsertChart('chRegression', {
+      type: 'scatter',
+      data: {
+        datasets: [
+          {
+            label: `Paired Samples (n=${pts.length})`,
+            data: pts,
+            backgroundColor: 'rgba(31,111,91,0.65)',
+            pointRadius: 4,
+          },
+          {
+            type: 'line',
+            label: fit ? `Linear Fit (slope=${fit.slope}, β_h=${hyp.beta_h ?? '—'})` : 'Linear Fit',
+            data: linePts,
+            borderColor: '#c43b2d',
+            borderWidth: 2.2,
+            pointRadius: 0,
+            fill: false,
+          },
+        ],
+      },
+      options: {
+        responsive: true, maintainAspectRatio: false,
+        plugins: { legend: { position: 'bottom', labels: { boxWidth: 12, font: { size: 11 } } } },
+        scales: {
+          x: { title: { display: true, text: 'Short-Grass Exposure Days [S−42; S−14]' } },
+          y: { title: { display: true, text: 'ΔPCV (points)' } },
+        },
+      },
+    });
   }
 
   async function loadCloudInspect() {
@@ -676,11 +863,33 @@
     }
   });
 
-  $('grassForm').addEventListener('submit', async (e) => {
+  $('singleBloodForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     try {
       const payload = {
-        date_utc: `${state.selectedDate || '2026-07-18'}T09:00:00Z`,
+        eid: $('sbEid').value,
+        sampled_date: $('sbDate').value,
+        pcv_pct: parseFloat($('sbPcv').value),
+        fec_epg: $('sbFec').value ? parseInt($('sbFec').value, 10) : null,
+        famacha: $('sbFam').value ? parseInt($('sbFam').value, 10) : null,
+        hb_g_l: $('sbHb').value ? parseFloat($('sbHb').value) : null,
+      };
+      const res = await api('/api/blood-sample', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      $('ingestResult').style.display = 'block';
+      $('ingestResult').textContent = JSON.stringify(res, null, 2);
+      await loadAll(true);
+      showToast(`Blood sample saved (${res.sample.category.toUpperCase()}, ${res.sample.points} pts). Charts updated!`);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  $('grassForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const gDate = $('gmDate').value || state.selectedDate || '2026-07-18';
+      const payload = {
+        date_utc: `${gDate}T09:00:00Z`,
         pasture_id: 'PA1',
         paddock_id: $('gmPad').value,
         lat: parseFloat($('gmLat').value),
@@ -692,8 +901,48 @@
       const res = await api('/grass-measurements', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
       $('ingestResult').style.display = 'block';
       $('ingestResult').textContent = JSON.stringify(res, null, 2);
-      await Promise.all([loadAudit(), loadCloudInspect()]);
-      showToast(`Recorded grass measurement ${res.measure_id}.`);
+      await loadAll(true);
+      showToast(`Grass height (${payload.height_cm} cm in ${payload.paddock_id}) saved. Map & charts updated!`);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  $('singleWeatherForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const payload = {
+        date: $('swDate').value,
+        t_mean: parseFloat($('swTemp').value),
+        precip_mm: parseFloat($('swRain').value),
+        soil_moist_pct: parseFloat($('swSm').value),
+      };
+      const res = await api('/api/weather', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      $('ingestResult').style.display = 'block';
+      $('ingestResult').textContent = JSON.stringify(res, null, 2);
+      state.selectedDate = payload.date;
+      await loadAll(true);
+      showToast(`Weather day ${payload.date} saved to TimescaleDB. Charts & risks updated!`);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  $('singleGrazingForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const payload = {
+        group_id: 'G1',
+        paddock_id: $('sgPad').value,
+        in_date: $('sgIn').value,
+        out_date: $('sgOut').value,
+        head_count: parseInt($('sgHeads').value, 10),
+      };
+      const res = await api('/api/grazing-move', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      $('ingestResult').style.display = 'block';
+      $('ingestResult').textContent = JSON.stringify(res, null, 2);
+      await loadAll(true);
+      showToast(`Grazing move to ${payload.paddock_id} saved. Charts & map updated!`);
     } catch (err) {
       showToast(err.message, true);
     }

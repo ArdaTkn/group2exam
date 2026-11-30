@@ -134,8 +134,22 @@ def compute_cell_and_animal_days(conn, target_dates: list[date] | None = None) -
         fec_row = cur.fetchone()
         mean_fec = float(fec_row["mean_fec"]) if fec_row and fec_row["mean_fec"] else 750.0
 
+        cur.execute(
+            """
+            SELECT paddock_id, date_utc::date AS mdate, AVG(height_cm) AS avg_h
+            FROM grass_measurement
+            WHERE COALESCE(note, '') != 'w_transect_cal' AND paddock_id IS NOT NULL
+            GROUP BY paddock_id, date_utc::date
+            """
+        )
+        manual_gm_rows = cur.fetchall()
+
         cur.execute("SELECT eid, group_id FROM animal WHERE status != 'dead'")
         animals = cur.fetchall()
+
+    manual_gm: dict[tuple[str, date], float] = {
+        (r["paddock_id"], r["mdate"]): float(r["avg_h"]) for r in manual_gm_rows
+    }
 
     # Map flight date -> cell_id -> drone baseline stats
     drone_by_date: dict[date, dict[str, dict]] = {}
@@ -242,12 +256,16 @@ def compute_cell_and_animal_days(conn, target_dates: list[date] | None = None) -
                     graze_cm *= 1.45
                 grow_cm = 0.28 * f_t * f_m_grow * max(0.0, 1.0 - h_med_state[cid] / 22.0)
                 h_med_state[cid] = _clamp(h_med_state[cid] + grow_cm - graze_cm, 1.0, 24.0)
+                if pad and (pad, d) in manual_gm:
+                    # Spec 3.1: ground measurement corrects height estimate between flights
+                    h_med_state[cid] = _clamp(manual_gm[(pad, d)], 0.5, 30.0)
                 h_p10_state[cid] = _clamp(h_med_state[cid] - 1.6, 0.8, 22.0)
                 # Update share below h_ref smoothly
                 share5_state[cid] = _clamp((h_ref + 2.0 - h_med_state[cid]) / 4.5, 0.0, 1.0)
 
         h_age = (d - last_flight_date).days if last_flight_date else 0
-        h_source = "drone" if is_flight else "model_interp"
+        has_ground_today = any(pad_k[1] == d for pad_k in manual_gm)
+        h_source = "drone" if is_flight else ("ground_d2" if has_ground_today else "model_interp")
 
         f_w = _clamp(gdd_7_28 / 200.0, 0.0, 1.0) * _clamp(wet_days_7_28 / 10.0, 0.0, 1.0)
 
@@ -898,6 +916,7 @@ def run_hypothesis_test(conn) -> dict:
 
     X_rows = []
     y_vals = []
+    scatter_points = []
     for eid, lst in by_eid.items():
         for i in range(len(lst) - 1):
             a, b = lst[i], lst[i + 1]
@@ -912,8 +931,16 @@ def run_hypothesis_test(conn) -> dict:
                 if ad:
                     short_days += float(ad["short_grass_day"] or 0.0)
                     exp_sum += float(ad["exposure_mean"] or 0.0)
+            d_pcv = float(b["pcv_pct"]) - float(a["pcv_pct"])
             X_rows.append([1.0, short_days, gdd_sum / 100.0, exp_sum])
-            y_vals.append(float(b["pcv_pct"]) - float(a["pcv_pct"]))
+            y_vals.append(d_pcv)
+            scatter_points.append({
+                "eid": eid,
+                "short_grass_days": round(short_days, 2),
+                "delta_pcv": round(d_pcv, 2),
+                "gdd": round(gdd_sum, 1),
+                "exposure": round(exp_sum, 2),
+            })
 
     n = len(X_rows)
     if n < 8:
@@ -925,6 +952,8 @@ def run_hypothesis_test(conn) -> dict:
             "p_value": None,
             "verdict": "insufficient_data",
             "message": "Not enough paired blood samples (minimum 8 pairs required).",
+            "points": scatter_points,
+            "linear_fit": None,
         }
 
     X = np.array(X_rows, dtype=float)
@@ -939,6 +968,14 @@ def run_hypothesis_test(conn) -> dict:
     dof = max(1, n - X.shape[1])
     s2 = float((resid @ resid) / dof)
     se = np.sqrt(np.maximum(np.diag(inv) * s2, 1e-12))
+
+    # Bivariate linear fit (ShortGrassDays vs delta_PCV) for chart trendline
+    x_s = X[:, 1]
+    if float(np.std(x_s)) > 1e-6:
+        slope, intercept = np.polyfit(x_s, y, 1)
+        linear_fit = {"slope": round(float(slope), 4), "intercept": round(float(intercept), 4)}
+    else:
+        linear_fit = {"slope": 0.0, "intercept": round(float(np.mean(y)), 4)}
 
     beta_h = float(beta[1])
     se_h = float(se[1])
@@ -966,4 +1003,6 @@ def run_hypothesis_test(conn) -> dict:
         "p_value": round(p_val, 4),
         "verdict": verdict,
         "message": msg,
+        "points": scatter_points,
+        "linear_fit": linear_fit,
     }

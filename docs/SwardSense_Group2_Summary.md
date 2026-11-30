@@ -71,10 +71,20 @@ Toggling the `Grass Height CHM (COG)` layer clearly contrasts heavily grazed sho
 
 ![CHM Layer and Sheep Card](docs/screenshots/02-flock-sheep-card.png)
 
-### 5.3 7-Day Risk Forecast & Cloud Storage Inspection
-Toggling `7-Day Risk Forecast` visualizes projected paddock risk alongside live MinIO S3 COG/STAC object listings and PostgreSQL/PostGIS/TimescaleDB row counts (`800` grid cells, `1,440` hourly weather rows, `48,000` `cell_day` rows).
+### 5.3 Interactive Data Entry & Validation Audit (Spec 6.1)
+Users can interactively add **Blood Samples (D4/D7)**, **Between-Flight Grass Height Measurements (D2)**, **Daily Weather (D3, TimescaleDB)**, and **Grazing Moves (D6)**, or upload CSV batches—each validated against specification bounds and immediately recomputing risks, decisions, map layers, and all 6 analytics charts.
 
-![7-Day Forecast and Cloud Architecture](docs/screenshots/03-cloud-hpc-architecture.png)
+![Interactive Data Entry and Validation](docs/screenshots/03-cloud-hpc-architecture.png)
+
+### 5.4 Live 6-Chart Season Analytics & Linear Regression (Spec 4.3)
+All 6 Chart.js visualizations update dynamically after any data entry or threshold change: (1) Flock Mean & 10th-Percentile PCV vs. Action/Critical thresholds, (2) Mean FEC & Flagged Sheep counts, (3) Daily Temp, Soil Moisture & Precipitation, (4) Pasture Risk (`p80` & `+7d Forecast`) vs. Mean Grass Height, (5) Paddock Comparison (`P01–P04`), and (6) Spec 4.3 OLS Linear Regression scatter plot (`ShortGrassDays` vs. `ΔPCV`) with live regression fit line.
+
+![Live 6-Chart Season Analytics and Linear Regression](docs/screenshots/04-live-analytics-6-charts.png)
+
+### 5.5 Data Sources & Provenance (Where Every Dataset Comes From)
+- **Drone RGB Orthomosaic (`D1`):** Real open-licensed (CC-BY) UAV survey streamed dynamically via HTTP range-reads from the **OpenAerialMap API** (*Suryabinayak ward 10*, `EPSG:32645`, 8 ha `400 × 200 m` crop resampled to `25 cm/px`), with a deterministic offline `EPSG:3059` Riga reference generator as fallback.
+- **Photogrammetry Surfaces (`DSM`, `DTM`, `CHM`, `NDVI`):** Derived from the real UAV RGB imagery + Excess Green vegetation index (`ExG`) and rolling micro-topography for two seasonal flights (`2026-06-20` and `2026-07-14`), then converted to validated COGs and calibrated against `D2`.
+- **Tabular & Boundary Datasets (`D2–D7`):** Generated in `pipeline/seed_demo.py` using the exact biological/weather equations and CSV/GeoJSON schemas defined in `Description.docx` and `simulator_en.html` (40 W-transect grass measurements per flight, 60 days × 24h weather, 4 paddocks + hospital paddock + water/wet/shade zones, 30 sheep `ISO 11784`, grazing log, and 3 rounds of blood/FEC/FAMACHA samples).
 
 ---
 
