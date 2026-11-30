@@ -1,0 +1,118 @@
+services:
+  db:
+    image: timescale/timescaledb-ha:pg16
+    container_name: swardsense-db
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-swardsense}
+      POSTGRES_USER: ${POSTGRES_USER:-swardsense}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-swardsense}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/home/postgres/pgdata/data
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-swardsense} -d ${POSTGRES_DB:-swardsense}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  minio:
+    image: pgsty/silo:latest
+    container_name: swardsense-minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - miniodata:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9000/minio/health/live || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  titiler:
+    image: ghcr.io/developmentseed/titiler:latest
+    container_name: swardsense-titiler
+    depends_on:
+      minio:
+        condition: service_healthy
+    ports:
+      - "8080:80"
+    environment:
+      PORT: "80"
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-minioadmin}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      AWS_S3_ENDPOINT: minio:9000
+      AWS_HTTPS: "NO"
+      AWS_VIRTUAL_HOSTING: "FALSE"
+      GDAL_DISABLE_READDIR_ON_OPEN: EMPTY_DIR
+      CPL_VSIL_CURL_ALLOWED_EXTENSIONS: .tif,.TIF,.tiff
+      TITILER_API_CORS_ORIGINS: "*"
+
+  api:
+    build:
+      context: ./api
+      dockerfile: Dockerfile
+    container_name: swardsense-api
+    command: ["uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    depends_on:
+      db:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-swardsense}:${POSTGRES_PASSWORD:-swardsense}@db:5432/${POSTGRES_DB:-swardsense}
+      S3_ENDPOINT_URL: http://minio:9000
+      S3_PUBLIC_URL: http://localhost:9000
+      S3_ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
+      S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      S3_BUCKET: swardsense
+      S3_ARCHIVE_BUCKET: swardsense-raw-archive
+      TITILER_INTERNAL_URL: http://titiler:80
+      TITILER_PUBLIC_URL: http://localhost:8080
+      PYTHONPATH: /app
+    volumes:
+      - ./api:/app/api
+      - ./web:/app/web:ro
+      - ./pipeline:/app/pipeline
+      - ./data:/app/data
+      - ./hpc:/app/hpc:ro
+
+  seeder:
+    build:
+      context: ./api
+      dockerfile: Dockerfile
+    container_name: swardsense-seeder
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    command: ["python", "/app/pipeline/seed_demo.py", "--if-empty"]
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-swardsense}:${POSTGRES_PASSWORD:-swardsense}@db:5432/${POSTGRES_DB:-swardsense}
+      S3_ENDPOINT_URL: http://minio:9000
+      S3_PUBLIC_URL: http://localhost:9000
+      S3_ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
+      S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      S3_BUCKET: swardsense
+      S3_ARCHIVE_BUCKET: swardsense-raw-archive
+      TITILER_INTERNAL_URL: http://titiler:80
+      TITILER_PUBLIC_URL: http://localhost:8080
+      PYTHONPATH: /app
+    volumes:
+      - ./api:/app/api
+      - ./pipeline:/app/pipeline
+      - ./data:/app/data
+
+volumes:
+  pgdata:
+  miniodata:

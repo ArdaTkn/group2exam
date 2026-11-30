@@ -1,0 +1,31 @@
+#!/bin/bash
+#PBS -N gdal_chm_grid
+#PBS -l nodes=1:ppn=8
+#PBS -l mem=48gb
+#PBS -l walltime=01:00:00
+#PBS -q batch
+
+# Dependent job (-W depend=afterok:<odm_jobid>):
+# Computes CHM = DSM - DTM, calibrates vs D2, aggregates 10x10m cells, syncs ~5 GB COGs to S3.
+set -euo pipefail
+
+module load singularity
+
+DATA=${DATA:-/mnt/beegfs/smartpasture/flights}
+FLIGHT=${FLIGHT:-P01_2026-07-14}
+DATE_UTC=${DATE_UTC:-2026-07-14T07:40:00Z}
+
+singularity exec --bind "$DATA:/datasets" "$HOME/containers/swardsense_python.sif" \
+  python /app/pipeline/process_flight.py \
+    --flight-id "$FLIGHT" \
+    --pasture-id PA1 \
+    --date-utc "$DATE_UTC" \
+    --ortho "/datasets/$FLIGHT/odm_orthophoto/odm_orthophoto.tif" \
+    --dsm "/datasets/$FLIGHT/odm_dem/dsm.tif" \
+    --dtm "/datasets/$FLIGHT/odm_dem/dtm.tif" \
+    --out-dir "/datasets/$FLIGHT/cog_products"
+
+# Sync finished COGs & STAC metadata (~5 GB/flight) to Cloud S3/MinIO
+rclone copy "/datasets/$FLIGHT/cog_products" "s3remote:swardsense/PA1/${DATE_UTC:0:10}/$FLIGHT" --transfers 8
+# Move raw images (20-92 GB) to cold archive after processing
+rclone move "/datasets/$FLIGHT/images" "s3remote:swardsense-raw-archive/PA1/$FLIGHT" --transfers 4

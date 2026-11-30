@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SwardSense PoC — Cloud &amp; GIS Parasite-Risk Decision System</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+  <link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="eyebrow">SwardSense Cloud &amp; HPC Proof-of-Concept · 8 ha / 800 Cells (10×10 m)</div>
+      <h1>Pasture Sward Monitoring &amp; Sheep Parasite-Risk Decision System</h1>
+    </div>
+    <div class="health-bar" id="healthBar">
+      <span class="badge" id="hPostgis">PostGIS</span>
+      <span class="badge" id="hTimescale">TimescaleDB</span>
+      <span class="badge" id="hMinio">MinIO S3</span>
+      <span class="badge" id="hTitiler">TiTiler COG</span>
+    </div>
+    <div class="top-actions">
+      <label class="ctrl-inline">
+        <span>Date</span>
+        <input type="date" id="datePicker">
+      </label>
+      <label class="ctrl-inline">
+        <span>Flight (COG)</span>
+        <select id="flightSelect"></select>
+      </label>
+      <button type="button" class="btn primary" id="runPipelineBtn">Run 06:00 Pipeline</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- KPI Strip -->
+    <section class="kpis" id="kpiStrip">
+      <div class="kpi"><div class="k-lbl">Active Paddock (Flock G1)</div><div class="k-val mono" id="kPad">—</div></div>
+      <div class="kpi"><div class="k-lbl">High-Risk Area</div><div class="k-val mono" id="kHighPct">—</div></div>
+      <div class="kpi"><div class="k-lbl">Mean Grass Height (CHM)</div><div class="k-val mono" id="kGrass">—</div></div>
+      <div class="kpi"><div class="k-lbl">Flock Health (Action / Critical)</div><div class="k-val mono" id="kSheep">—</div></div>
+      <div class="kpi"><div class="k-lbl">Open Decisions</div><div class="k-val mono" id="kDec">—</div></div>
+      <div class="kpi"><div class="k-lbl">Drone CHM RMSE (Target ≤ 2 cm)</div><div class="k-val mono" id="kRmse">—</div></div>
+    </section>
+
+    <!-- Map + Layer Controls -->
+    <section class="card map-section">
+      <div class="map-toolbar">
+        <div>
+          <h2>Geospatial Risk &amp; Drone COG Map (MapLibre GL JS + TiTiler + PostGIS)</h2>
+          <div class="hint" id="droneSourceNote">Loading drone provenance...</div>
+        </div>
+        <div class="layer-toggles">
+          <label><input type="checkbox" id="lyOrtho" checked> RGB Orthomosaic (COG)</label>
+          <label><input type="checkbox" id="lyChm"> Grass Height CHM (COG)</label>
+          <label><input type="checkbox" id="lyRisk" checked> 10×10 m Risk Grid</label>
+          <label><input type="checkbox" id="lyForecast"> 7-Day Risk Forecast</label>
+          <label><input type="checkbox" id="lyPaddocks" checked> Paddocks &amp; Zones (D5)</label>
+          <label><input type="checkbox" id="lyDung" checked> Dung Detections (CV)</label>
+          <button type="button" class="btn sm" id="fitBtn">Zoom to Pasture</button>
+        </div>
+      </div>
+      <div id="map"></div>
+      <div class="map-legend">
+        <span><b>Risk Score:</b></span>
+        <span><i class="dot" style="background:#2f8a4c"></i> Low (&lt; 0.35)</span>
+        <span><i class="dot" style="background:#d99b26"></i> Medium (0.35–0.65)</span>
+        <span><i class="dot" style="background:#c43b2d"></i> High (&ge; 0.65)</span>
+        <span class="sep">|</span>
+        <span><i class="dot" style="background:#2f7fc1"></i> Water / Wet Area</span>
+        <span><i class="dot" style="background:#7c4d2b"></i> Dung Point (CV)</span>
+        <span class="hint" style="margin-left:auto">Click any 10×10 m cell to inspect all 6 risk factors (Fh..Fr)</span>
+      </div>
+    </section>
+
+    <!-- Tabs -->
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="decisions">1. Decisions (Spec 5.1–5.3)</button>
+      <button class="tab" data-tab="flock">2. Flock &amp; Sheep Card (Spec 4.2)</button>
+      <button class="tab" data-tab="ingest">3. Live Ingest &amp; Validation (Spec 6.1)</button>
+      <button class="tab" data-tab="hypothesis">4. Hypothesis Test &amp; Settings (Spec 4.3)</button>
+      <button class="tab" data-tab="cloud">5. Cloud &amp; HPC Architecture</button>
+    </nav>
+
+    <!-- Tab 1: Decisions -->
+    <section class="tab-panel active" id="tab-decisions">
+      <div class="panel-head">
+        <h2>Open &amp; Historical Decisions</h2>
+        <select id="decFilter">
+          <option value="all">All Statuses</option>
+          <option value="open">Open Only</option>
+          <option value="confirmed">Confirmed</option>
+          <option value="rejected">Rejected</option>
+          <option value="done">Closed (Done)</option>
+        </select>
+      </div>
+      <div class="decision-grid" id="decisionList"></div>
+    </section>
+
+    <!-- Tab 2: Flock & Sheep Card -->
+    <section class="tab-panel" id="tab-flock">
+      <div class="split-2">
+        <div class="card">
+          <div class="panel-head">
+            <h2>Flock G1 Register &amp; Latest Blood Score (30 Sheep)</h2>
+            <input type="text" id="sheepSearch" placeholder="Search EID or Visual ID...">
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Visual ID</th>
+                  <th>EID (ISO 11784)</th>
+                  <th class="num">PCV %</th>
+                  <th class="num">FEC (EPG)</th>
+                  <th class="num">FAMACHA</th>
+                  <th class="num">Pts</th>
+                  <th>Category</th>
+                </tr>
+              </thead>
+              <tbody id="sheepTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="card" id="sheepCard">
+          <h2>Sheep Card (Select a sheep on the left)</h2>
+          <p class="hint">Displays PCV/FEC history, paddock grazing exposure [S−42; S−14], and Stage A scoring breakdown.</p>
+          <div id="sheepCardBody"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 3: Live Ingest & Validation -->
+    <section class="tab-panel" id="tab-ingest">
+      <div class="split-2">
+        <div class="card stack-sm">
+          <h2>Live Data Ingestion (Spec 6.1 Strict Validation)</h2>
+          <div class="callout">
+            <strong>Class Demo Trigger:</strong> Upload <code>blood_samples_round3_demo.csv</code> (30 valid sheep + 1 deliberate out-of-range row <code>pcv_pct=99.0</code>) to see validation error logging and instant Decision 2 alerts.
+            <div style="margin-top:8px">
+              <button type="button" class="btn primary" id="demoRound3Btn">Upload Round 3 Demo CSV</button>
+            </div>
+          </div>
+          <form id="bloodUploadForm" class="upload-box">
+            <label><b>Upload Custom Blood Tests CSV (D4/D7):</b></label>
+            <div class="row-inline">
+              <input type="file" id="bloodFile" accept=".csv" required>
+              <button type="submit" class="btn">Upload CSV</button>
+            </div>
+          </form>
+          <form id="grassForm" class="upload-box">
+            <label><b>Add Field Grass Measurement (D2, Mobile GPS Entry):</b></label>
+            <div class="form-grid">
+              <label>Paddock <select id="gmPad"><option>P01</option><option>P02</option><option selected>P03</option><option>P04</option></select></label>
+              <label>Height (cm) <input type="number" id="gmHeight" step="0.1" value="3.8" required></label>
+              <label>Lat <input type="number" id="gmLat" step="0.000001" required></label>
+              <label>Lon <input type="number" id="gmLon" step="0.000001" required></label>
+            </div>
+            <button type="submit" class="btn" style="margin-top:8px">Submit Measurement</button>
+          </form>
+          <pre id="ingestResult" class="code-box" style="display:none"></pre>
+        </div>
+
+        <div class="card">
+          <h2>Ingestion Audit Log (Never Silently Drops Errors)</h2>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Time (UTC)</th><th>Dataset</th><th>File</th><th class="num">Total</th><th class="num">Accepted</th><th class="num">Rejected</th><th>Errors</th></tr>
+              </thead>
+              <tbody id="auditBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 4: Hypothesis & Settings -->
+    <section class="tab-panel" id="tab-hypothesis">
+      <div class="split-2">
+        <div class="card">
+          <h2>Grass-Height Hypothesis Test (Spec 4.3 OLS Regression)</h2>
+          <p class="hint">Tests whether days spent on short grass (&lt; H_ref) in [S−42; S−14] significantly reduce ΔPCV between consecutive blood samples, controlling for GDD and exposure.</p>
+          <div class="hyp-kpis" id="hypKpis"></div>
+          <div class="verdict-box" id="hypVerdict"></div>
+        </div>
+        <div class="card">
+          <h2>Configurable Model Weights &amp; Thresholds (Stored in DB)</h2>
+          <p class="hint">Per Spec 1.1 &amp; 2.5, thresholds and weights are not hard-coded. Saving triggers immediate recomputation across all 800 cells × 60 days.</p>
+          <form id="settingsForm" class="form-grid">
+            <label>w_h (short grass) <input type="number" step="0.1" id="cfg_wh"></label>
+            <label>w_w (weather) <input type="number" step="0.1" id="cfg_ww"></label>
+            <label>w_k (contamination) <input type="number" step="0.1" id="cfg_wk"></label>
+            <label>H_ref (cm) <input type="number" step="0.5" id="cfg_href"></label>
+            <label>risk_high <input type="number" step="0.05" id="cfg_rhigh"></label>
+            <label>PCV Action (%) <input type="number" step="0.5" id="cfg_pcvact"></label>
+            <label>Rule Mode
+              <select id="cfg_mode">
+                <option value="spec">Points Scale (Spec 4.2)</option>
+                <option value="tst">Anaemia Only (TST)</option>
+              </select>
+            </label>
+          </form>
+          <button type="button" class="btn primary" id="saveSettingsBtn" style="margin-top:10px">Save &amp; Recompute All Risks</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 5: Cloud & HPC Architecture -->
+    <section class="tab-panel" id="tab-cloud">
+      <div class="split-2">
+        <div class="card">
+          <h2>MinIO S3 Object Storage &amp; STAC Catalog</h2>
+          <p class="hint">Drone orthomosaics, CHMs, and NDVI are stored as Cloud-Optimized GeoTIFFs (COGs) and streamed directly by TiTiler via HTTP Range requests (no separate tile cache).</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Object Key</th><th class="num">Size (KB)</th><th>Direct Link</th></tr></thead>
+              <tbody id="s3Body"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="card stack-sm">
+          <h2>PostGIS + TimescaleDB Live Row Counts</h2>
+          <div class="counts-grid" id="dbCounts"></div>
+          <h3>Production Scaling Path (50 ha / 3 Pastures on RTU HPC "Rudens")</h3>
+          <p class="hint">
+            This PoC runs an 8 ha slice locally via Docker Compose. In production, raw Mavic 3M flights (20–92 GB) are uploaded over wired network directly to RTU HPC BeeGFS and processed via chained Torque/Moab jobs (<code>hpc/submit_chain.sh</code>):
+            <code>ODM (16 cores, 160 GB RAM) → GDAL CHM &amp; 10m grid → PyTorch/YOLO (L40S GPU)</code>, transferring only ~5 GB/flight of finished COGs back to Cloud S3.
+          </p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

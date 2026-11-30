@@ -1,0 +1,593 @@
+(() => {
+  'use strict';
+
+  const $ = (id) => document.getElementById(id);
+  const state = {
+    overview: null,
+    map: null,
+    mapLoaded: false,
+    cellsGeojson: null,
+    paddocksGeojson: null,
+    dungGeojson: null,
+    animals: [],
+    selectedFlightId: null,
+    selectedDate: null,
+  };
+
+  async function api(url, opts = {}) {
+    const res = await fetch(url, opts);
+    if (!res.ok) {
+      const txt = await res.text();
+      throw new Error(`${res.status}: ${txt}`);
+    }
+    return res.json();
+  }
+
+  function setBadge(id, label, ok) {
+    const el = $(id);
+    el.textContent = `${label}: ${ok ? 'OK' : 'DOWN'}`;
+    el.className = `badge ${ok ? 'ok' : 'bad'}`;
+  }
+
+  async function refreshHealth() {
+    try {
+      const h = await api('/health');
+      setBadge('hPostgis', 'PostGIS', h.postgis);
+      setBadge('hTimescale', 'TimescaleDB', h.timescaledb);
+      setBadge('hMinio', 'MinIO S3', h.minio);
+      setBadge('hTitiler', 'TiTiler COG', h.titiler);
+    } catch {
+      ['hPostgis', 'hTimescale', 'hMinio', 'hTitiler'].forEach((id) => setBadge(id, id.slice(1), false));
+    }
+  }
+
+  function initMap(bbox) {
+    if (state.map) return;
+    const center = bbox ? [(bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2] : [24.102, 56.951];
+    state.map = new maplibregl.Map({
+      container: 'map',
+      style: {
+        version: 8,
+        sources: {
+          osm: {
+            type: 'raster',
+            tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'],
+            tileSize: 256,
+            attribution: '&copy; OpenStreetMap contributors',
+          },
+        },
+        layers: [{ id: 'osm-base', type: 'raster', source: 'osm' }],
+      },
+      center,
+      zoom: 16,
+      maxZoom: 21,
+    });
+    state.map.addControl(new maplibregl.NavigationControl(), 'top-right');
+
+    state.map.on('load', () => {
+      state.mapLoaded = true;
+      updateMapSources();
+      if (bbox) {
+        state.map.fitBounds([[bbox[0], bbox[1]], [bbox[2], bbox[3]]], { padding: 30, duration: 0 });
+      }
+    });
+
+    state.map.on('click', 'cells-fill', (e) => {
+      if (!e.features || !e.features.length) return;
+      const p = e.features[0].properties;
+      const html = `
+        <div style="min-width:225px">
+          <b>${p.cell_id}</b> (${p.paddock_id || '—'} · ${p.zone_type})
+          <table class="popup-table">
+            <tr><td>Grass median / p10</td><td class="mono">${p.h_med_cm} / ${p.h_p10_cm} cm</td></tr>
+            <tr><td>Share &lt; 5 cm</td><td class="mono">${(p.share_below5cm * 100).toFixed(0)}%</td></tr>
+            <tr><td>NDVI / Dung</td><td class="mono">${p.ndvi} / ${p.dung_per_100m2} per 100m²</td></tr>
+            <tr><td>Sheep-days (60d)</td><td class="mono">${p.sheep_days_60d}</td></tr>
+            <tr><td>Rest / GDD7-28</td><td class="mono">${p.days_since_grazed} d / ${p.gdd_7_28}</td></tr>
+            <tr><td>Factors Fh/Fw/Fk</td><td class="mono">${p.f_h} / ${p.f_w} / ${p.f_k}</td></tr>
+            <tr><td>Factors Fm/Fz/Fr</td><td class="mono">${p.f_m} / ${p.f_z} / ${p.f_r}</td></tr>
+            <tr><td><b>Risk Today / +7d</b></td><td class="mono"><b>${p.risk_score} (${p.risk_class}) / ${p.risk_7d_score}</b></td></tr>
+          </table>
+        </div>
+      `;
+      new maplibregl.Popup().setLngLat(e.lngLat).setHTML(html).addTo(state.map);
+    });
+
+    state.map.on('mouseenter', 'cells-fill', () => { state.map.getCanvas().style.cursor = 'pointer'; });
+    state.map.on('mouseleave', 'cells-fill', () => { state.map.getCanvas().style.cursor = ''; });
+  }
+
+  function getSelectedFlight() {
+    if (!state.overview || !state.overview.flights.length) return null;
+    return state.overview.flights.find((f) => f.flight_id === state.selectedFlightId) || state.overview.flights[0];
+  }
+
+  function updateMapSources() {
+    if (!state.mapLoaded) return;
+    const map = state.map;
+    const fl = getSelectedFlight();
+    const titiler = state.overview.titiler_public_url;
+
+    // 1. TiTiler COG layers (RGB Orthomosaic & CHM)
+    ['cog-ortho-layer', 'cog-chm-layer'].forEach((lid) => { if (map.getLayer(lid)) map.removeLayer(lid); });
+    ['cog-ortho-src', 'cog-chm-src'].forEach((sid) => { if (map.getSource(sid)) map.removeSource(sid); });
+
+    if (fl && fl.ortho_uri) {
+      map.addSource('cog-ortho-src', {
+        type: 'raster',
+        tiles: [`${titiler}/cog/tiles/WebMercatorQuad/{z}/{x}/{y}.png?url=${encodeURIComponent(fl.ortho_uri)}`],
+        tileSize: 256,
+        bounds: fl.bbox || undefined,
+        minzoom: 12,
+        maxzoom: 21,
+      });
+      map.addLayer({
+        id: 'cog-ortho-layer',
+        type: 'raster',
+        source: 'cog-ortho-src',
+        layout: { visibility: $('lyOrtho').checked ? 'visible' : 'none' },
+      });
+    }
+
+    if (fl && fl.chm_uri) {
+      map.addSource('cog-chm-src', {
+        type: 'raster',
+        tiles: [`${titiler}/cog/tiles/WebMercatorQuad/{z}/{x}/{y}.png?url=${encodeURIComponent(fl.chm_uri)}&rescale=0,20&colormap_name=ylgn`],
+        tileSize: 256,
+        bounds: fl.bbox || undefined,
+        minzoom: 12,
+        maxzoom: 21,
+      });
+      map.addLayer({
+        id: 'cog-chm-layer',
+        type: 'raster',
+        source: 'cog-chm-src',
+        paint: { 'raster-opacity': 0.85 },
+        layout: { visibility: $('lyChm').checked ? 'visible' : 'none' },
+      });
+    }
+
+    // 2. 10x10m Risk Grid (Today or 7-day forecast)
+    if (state.cellsGeojson) {
+      if (map.getSource('cells-src')) {
+        map.getSource('cells-src').setData(state.cellsGeojson);
+      } else {
+        map.addSource('cells-src', { type: 'geojson', data: state.cellsGeojson });
+        map.addLayer({
+          id: 'cells-fill',
+          type: 'fill',
+          source: 'cells-src',
+          paint: {
+            'fill-color': ['interpolate', ['linear'], ['get', 'risk_score'], 0.0, '#2f8a4c', 0.35, '#d99b26', 0.65, '#c43b2d', 1.0, '#7d150e'],
+            'fill-opacity': 0.56,
+            'fill-outline-color': 'rgba(20,30,25,0.22)',
+          },
+        });
+      }
+      const riskProp = $('lyForecast').checked ? 'risk_7d_score' : 'risk_score';
+      map.setPaintProperty('cells-fill', 'fill-color', [
+        'interpolate', ['linear'], ['get', riskProp],
+        0.0, '#2f8a4c', 0.35, '#d99b26', 0.65, '#c43b2d', 1.0, '#7d150e',
+      ]);
+      const showRisk = $('lyRisk').checked || $('lyForecast').checked;
+      map.setLayoutProperty('cells-fill', 'visibility', showRisk ? 'visible' : 'none');
+    }
+
+    // 3. Paddocks & Zones (D5)
+    if (state.paddocksGeojson) {
+      if (!map.getSource('pads-src')) {
+        map.addSource('pads-src', { type: 'geojson', data: state.paddocksGeojson });
+        map.addLayer({
+          id: 'zones-fill',
+          type: 'fill',
+          source: 'pads-src',
+          filter: ['==', ['get', 'feature_kind'], 'zone'],
+          paint: {
+            'fill-color': ['match', ['get', 'zone_type'], 'water', '#2f7fc1', 'wet_area', '#4fa3d1', 'shade', '#245937', '#888'],
+            'fill-opacity': 0.28,
+          },
+        });
+        map.addLayer({
+          id: 'pads-line',
+          type: 'line',
+          source: 'pads-src',
+          filter: ['==', ['get', 'feature_kind'], 'paddock'],
+          paint: { 'line-color': '#122018', 'line-width': 2.5 },
+        });
+        state.padMarkers = [];
+        state.paddocksGeojson.features
+          .filter((f) => f.properties.feature_kind === 'paddock')
+          .forEach((f) => {
+            const ring = f.geometry.coordinates[0];
+            const cx = ring.reduce((s, p) => s + p[0], 0) / ring.length;
+            const cy = ring.reduce((s, p) => s + p[1], 0) / ring.length;
+            const el = document.createElement('div');
+            el.textContent = f.properties.paddock_id;
+            el.style.cssText = 'background:rgba(255,255,255,0.88);color:#122018;font:600 12px IBM Plex Mono,monospace;padding:1px 6px;border-radius:4px;border:1px solid #122018;pointer-events:none;';
+            const mk = new maplibregl.Marker({ element: el }).setLngLat([cx, cy]).addTo(map);
+            state.padMarkers.push(mk);
+          });
+      }
+      const vis = $('lyPaddocks').checked ? 'visible' : 'none';
+      ['zones-fill', 'pads-line'].forEach((id) => map.setLayoutProperty(id, 'visibility', vis));
+      (state.padMarkers || []).forEach((mk) => { mk.getElement().style.display = vis === 'visible' ? 'block' : 'none'; });
+    }
+
+    // 4. Dung Detections
+    if (state.dungGeojson) {
+      if (map.getSource('dung-src')) {
+        map.getSource('dung-src').setData(state.dungGeojson);
+      } else {
+        map.addSource('dung-src', { type: 'geojson', data: state.dungGeojson });
+        map.addLayer({
+          id: 'dung-pts',
+          type: 'circle',
+          source: 'dung-src',
+          paint: { 'circle-radius': 3.5, 'circle-color': '#7c4d2b', 'circle-stroke-color': '#fff', 'circle-stroke-width': 1 },
+        });
+      }
+      map.setLayoutProperty('dung-pts', 'visibility', $('lyDung').checked ? 'visible' : 'none');
+    }
+  }
+
+  async function loadAll(keepDate = false) {
+    const qDate = keepDate && state.selectedDate ? `?date=${state.selectedDate}` : '';
+    const ov = await api(`/api/overview${qDate}`);
+    state.overview = ov;
+    if (!keepDate || !state.selectedDate) state.selectedDate = ov.selected_date;
+
+    // Populate controls
+    const dp = $('datePicker');
+    dp.min = ov.date_range.min || '';
+    dp.max = ov.date_range.max || '';
+    dp.value = state.selectedDate || '';
+
+    const fsel = $('flightSelect');
+    if (!fsel.options.length && ov.flights.length) {
+      ov.flights.forEach((f) => {
+        const o = document.createElement('option');
+        o.value = f.flight_id;
+        o.textContent = `${f.flight_id} (${f.date_utc.slice(0, 10)})`;
+        fsel.appendChild(o);
+      });
+      state.selectedFlightId = ov.flights[0].flight_id;
+    }
+
+    // KPIs
+    $('kPad').textContent = ov.active_paddock || '—';
+    $('kHighPct').textContent = `${ov.high_risk_pct}%`;
+    $('kGrass').textContent = `${ov.mean_grass_cm} cm`;
+    const act = (ov.sheep_categories.action || 0) + (ov.sheep_categories.critical || 0);
+    $('kSheep').textContent = `${ov.n_sheep} total (${act} flagged)`;
+    $('kDec').textContent = ov.open_decisions;
+    $('kRmse').textContent = ov.latest_rmse_cm !== null ? `${ov.latest_rmse_cm} cm` : '—';
+
+    const [cells, pads, dung] = await Promise.all([
+      api(`/api/map/cells?date=${state.selectedDate}`),
+      api('/api/map/paddocks'),
+      api(`/api/map/dung?flight_id=${state.selectedFlightId || ''}`),
+    ]);
+    state.cellsGeojson = cells;
+    state.paddocksGeojson = pads;
+    state.dungGeojson = dung;
+
+    const fl = getSelectedFlight();
+    if (fl) {
+      $('droneSourceNote').textContent = `Source: ${fl.source_note} · GSD ${fl.gsd_cm} cm · R²=${fl.chm_r2} · CRS=${fl.crs}`;
+      if (fl.bbox) {
+        $('gmLat').value = ((fl.bbox[1] + fl.bbox[3]) / 2).toFixed(6);
+        $('gmLon').value = ((fl.bbox[0] + fl.bbox[2]) / 2).toFixed(6);
+      }
+      initMap(fl.bbox);
+    }
+    updateMapSources();
+
+    await Promise.all([loadDecisions(), loadFlock(), loadAudit(), loadHypothesis(), loadSettings(), loadCloudInspect()]);
+  }
+
+  async function loadDecisions() {
+    const status = $('decFilter').value || 'all';
+    const data = await api(`/decisions?status=${status}`);
+    const list = data.decisions || [];
+    if (!list.length) {
+      $('decisionList').innerHTML = '<div class="card hint">No decisions match this filter.</div>';
+      return;
+    }
+    $('decisionList').innerHTML = list.map((d) => {
+      const cls = d.category || d.urgency || '';
+      return `
+        <article class="dec-card ${cls}">
+          <div class="dec-top">
+            <strong>${d.type} ${d.visual_id ? `· Sheep ${d.visual_id}` : `· ${d.from_paddock} → ${d.to_paddock}`}</strong>
+            <span class="pill ${d.status}">${d.status}</span>
+          </div>
+          <div class="hint mono">${d.decision_id} · ${d.created_utc.slice(0, 16).replace('T', ' ')} UTC</div>
+          <div class="notif-box">${d.notification_text || ''}</div>
+          <div class="dec-actions">
+            <button type="button" class="btn sm primary" onclick="window._actDecision('${d.decision_id}', 'confirmed')">Confirm</button>
+            <button type="button" class="btn sm" onclick="window._rejectDecision('${d.decision_id}')">Reject</button>
+            <select onchange="window._setVetOutcome('${d.decision_id}', this.value)">
+              <option value="">Vet outcome label...</option>
+              <option value="clinical_parasitism" ${d.vet_outcome === 'clinical_parasitism' ? 'selected' : ''}>clinical_parasitism</option>
+              <option value="subclinical_parasitism" ${d.vet_outcome === 'subclinical_parasitism' ? 'selected' : ''}>subclinical_parasitism</option>
+              <option value="healthy" ${d.vet_outcome === 'healthy' ? 'selected' : ''}>healthy</option>
+              <option value="other_cause" ${d.vet_outcome === 'other_cause' ? 'selected' : ''}>other_cause</option>
+            </select>
+          </div>
+          <details>
+            <summary class="hint" style="cursor:pointer">Spec 5.3 JSON Payload</summary>
+            <pre class="code-box">${JSON.stringify(d.payload_json, null, 2)}</pre>
+          </details>
+        </article>
+      `;
+    }).join('');
+  }
+
+  window._actDecision = async (id, status) => {
+    await api(`/decisions/${id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ status }) });
+    await loadAll(true);
+  };
+  window._rejectDecision = async (id) => {
+    const reason = prompt('Enter rejection reason (audit log):', 'Paddock fence under repair');
+    if (reason === null) return;
+    await api(`/decisions/${id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ status: 'rejected', reject_reason: reason }) });
+    await loadAll(true);
+  };
+  window._setVetOutcome = async (id, outcome) => {
+    if (!outcome) return;
+    await api(`/decisions/${id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ status: 'done', vet_outcome: outcome }) });
+    await loadAll(true);
+  };
+
+  async function loadFlock() {
+    const data = await api('/api/animals');
+    state.animals = data.animals || [];
+    renderFlockTable();
+  }
+
+  function renderFlockTable() {
+    const q = ($('sheepSearch').value || '').trim().toLowerCase();
+    const rows = state.animals.filter((a) => !q || a.visual_id.toLowerCase().includes(q) || a.eid.toLowerCase().includes(q));
+    $('sheepTableBody').innerHTML = rows.map((a) => `
+      <tr class="clickable" onclick="window._openSheep('${a.eid}')">
+        <td><b>${a.visual_id}</b></td>
+        <td class="mono">${a.eid}</td>
+        <td class="num">${a.pcv_pct ?? '—'}</td>
+        <td class="num">${a.fec_epg ?? '—'}</td>
+        <td class="num">${a.famacha ?? '—'}</td>
+        <td class="num">${a.points ?? '—'}</td>
+        <td><span class="pill ${a.category || 'normal'}">${a.category || 'normal'}</span></td>
+      </tr>
+    `).join('');
+  }
+
+  window._openSheep = async (eid) => {
+    const d = await api(`/animals/${eid}/status`);
+    const a = d.animal;
+    const lat = d.latest_sample || {};
+    const factors = (lat.top_factors || []).map((f) => `<li>${f}</li>`).join('');
+    $('sheepCardBody').innerHTML = `
+      <div class="panel-head">
+        <div><h3>Sheep ${a.visual_id} · EID ${a.eid}</h3><div class="hint">${a.breed} · ${a.status} · Group ${a.group_id}</div></div>
+        <span class="pill ${lat.category || 'normal'}">${lat.category || 'normal'} (${lat.points ?? 0} pts)</span>
+      </div>
+      <ul>${factors || '<li>No risk factors flagged.</li>'}</ul>
+      <canvas id="sheepChart" class="sheep-chart"></canvas>
+      <h3>Sampling History</h3>
+      <div class="table-wrap" style="max-height:180px">
+        <table>
+          <thead><tr><th>Date</th><th class="num">PCV %</th><th class="num">Hb</th><th class="num">Alb</th><th class="num">FEC</th><th class="num">FAM</th><th>Cat</th></tr></thead>
+          <tbody>
+            ${d.samples.map((s) => `<tr><td class="mono">${s.sampled_at.slice(0, 10)}</td><td class="num">${s.pcv_pct}</td><td class="num">${s.hb_g_l ?? '—'}</td><td class="num">${s.alb_g_l ?? '—'}</td><td class="num">${s.fec_epg ?? '—'}</td><td class="num">${s.famacha ?? '—'}</td><td>${s.category}</td></tr>`).join('')}
+          </tbody>
+        </table>
+      </div>
+    `;
+    drawSheepChart(d.samples);
+  };
+
+  function drawSheepChart(samples) {
+    const cv = $('sheepChart');
+    if (!cv || !samples.length) return;
+    const ctx = cv.getContext('2d');
+    const w = cv.clientWidth || 460;
+    const h = 180;
+    cv.width = w; cv.height = h;
+    ctx.clearRect(0, 0, w, h);
+    const pad = 34;
+    const xStep = samples.length > 1 ? (w - 2 * pad) / (samples.length - 1) : 0;
+    const yPcv = (v) => h - pad - ((Math.max(10, Math.min(38, v)) - 10) / 28) * (h - 2 * pad);
+
+    // Threshold line at 19%
+    ctx.strokeStyle = '#c43b2d'; ctx.setLineDash([4, 3]);
+    ctx.beginPath(); ctx.moveTo(pad, yPcv(19)); ctx.lineTo(w - pad, yPcv(19)); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = '#c43b2d'; ctx.font = '11px IBM Plex Mono';
+    ctx.fillText('PCV 19% Action', pad + 4, yPcv(19) - 4);
+
+    // Line
+    ctx.strokeStyle = '#1f6f5b'; ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    samples.forEach((s, i) => {
+      const x = pad + (samples.length > 1 ? i * xStep : (w - 2 * pad) / 2);
+      const y = yPcv(s.pcv_pct);
+      i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+    });
+    ctx.stroke();
+
+    samples.forEach((s, i) => {
+      const x = pad + (samples.length > 1 ? i * xStep : (w - 2 * pad) / 2);
+      const y = yPcv(s.pcv_pct);
+      ctx.fillStyle = '#1f6f5b'; ctx.beginPath(); ctx.arc(x, y, 4, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#1a261f'; ctx.fillText(`${s.pcv_pct}%`, x - 12, y - 8);
+      ctx.fillStyle = '#58665e'; ctx.fillText(s.sampled_at.slice(5, 10), x - 16, h - 10);
+    });
+  }
+
+  async function loadAudit() {
+    const data = await api('/api/audit');
+    $('auditBody').innerHTML = (data.audits || []).map((a) => `
+      <tr>
+        <td class="mono">${a.created_utc.slice(0, 19).replace('T', ' ')}</td>
+        <td>${a.dataset_type}</td>
+        <td class="mono">${a.filename}</td>
+        <td class="num">${a.total_rows}</td>
+        <td class="num">${a.accepted_rows}</td>
+        <td class="num" style="color:${a.rejected_rows > 0 ? 'var(--crit)' : 'inherit'}">${a.rejected_rows}</td>
+        <td class="mono">${(a.errors_json || []).map((e) => `Row ${e.row} (${e.field}): ${e.message}`).join('; ') || '—'}</td>
+      </tr>
+    `).join('');
+  }
+
+  async function loadHypothesis() {
+    const h = await api('/api/hypothesis');
+    $('hypKpis').innerHTML = `
+      <div><div class="hint">Paired Samples</div><div class="k-val mono">${h.n_pairs}</div></div>
+      <div><div class="hint">Estimate β_h</div><div class="k-val mono">${h.beta_h ?? '—'}</div></div>
+      <div><div class="hint">95% CI</div><div class="k-val mono">${h.ci_95 ? `${h.ci_95[0]} … ${h.ci_95[1]}` : '—'}</div></div>
+      <div><div class="hint">p-value</div><div class="k-val mono">${h.p_value ?? '—'}</div></div>
+    `;
+    const box = $('hypVerdict');
+    box.textContent = h.message || '';
+    box.className = `verdict-box ${h.verdict === 'supported' ? 'supported' : ''}`;
+  }
+
+  async function loadSettings() {
+    const cfg = await api('/api/settings');
+    $('cfg_wh').value = cfg.risk_model.w_h;
+    $('cfg_ww').value = cfg.risk_model.w_w;
+    $('cfg_wk').value = cfg.risk_model.w_k;
+    $('cfg_href').value = cfg.risk_model.h_ref;
+    $('cfg_rhigh').value = cfg.risk_model.risk_high;
+    $('cfg_pcvact').value = cfg.sheep_scoring.pcv_action;
+    $('cfg_mode').value = cfg.sheep_scoring.rule_mode;
+  }
+
+  async function loadCloudInspect() {
+    const c = await api('/api/cloud/inspect');
+    $('s3Body').innerHTML = (c.s3_objects || []).map((o) => `
+      <tr>
+        <td class="mono">${o.key}</td>
+        <td class="num">${(o.size_bytes / 1024).toFixed(1)}</td>
+        <td><a href="${o.http_url}" target="_blank" rel="noopener">Open</a></td>
+      </tr>
+    `).join('');
+    $('dbCounts').innerHTML = Object.entries(c.db_table_counts || {}).map(([k, v]) => `
+      <div class="count-tile"><div class="hint mono">${k}</div><div class="k-val mono">${v}</div></div>
+    `).join('');
+  }
+
+  // Event listeners
+  document.querySelectorAll('.tab').forEach((btn) => btn.addEventListener('click', () => {
+    document.querySelectorAll('.tab').forEach((b) => b.classList.remove('active'));
+    document.querySelectorAll('.tab-panel').forEach((p) => p.classList.remove('active'));
+    btn.classList.add('active');
+    $(`tab-${btn.dataset.tab}`).classList.add('active');
+  }));
+
+  ['lyOrtho', 'lyChm', 'lyRisk', 'lyForecast', 'lyPaddocks', 'lyDung'].forEach((id) => {
+    $(id).addEventListener('change', () => updateMapSources());
+  });
+  $('flightSelect').addEventListener('change', async () => {
+    state.selectedFlightId = $('flightSelect').value;
+    state.dungGeojson = await api(`/api/map/dung?flight_id=${state.selectedFlightId}`);
+    updateMapSources();
+    const fl = getSelectedFlight();
+    if (fl) $('droneSourceNote').textContent = `Source: ${fl.source_note} · GSD ${fl.gsd_cm} cm · R²=${fl.chm_r2} · CRS=${fl.crs}`;
+  });
+  $('datePicker').addEventListener('change', async () => {
+    state.selectedDate = $('datePicker').value;
+    await loadAll(true);
+  });
+  $('fitBtn').addEventListener('click', () => {
+    const fl = getSelectedFlight();
+    if (fl && fl.bbox && state.map) state.map.fitBounds([[fl.bbox[0], fl.bbox[1]], [fl.bbox[2], fl.bbox[3]]], { padding: 30 });
+  });
+  $('runPipelineBtn').addEventListener('click', async () => {
+    $('runPipelineBtn').disabled = true;
+    await api(`/api/pipeline/run?date=${state.selectedDate || ''}`, { method: 'POST' });
+    await loadAll(true);
+    $('runPipelineBtn').disabled = false;
+  });
+  $('decFilter').addEventListener('change', loadDecisions);
+  $('sheepSearch').addEventListener('input', renderFlockTable);
+
+  $('demoRound3Btn').addEventListener('click', async () => {
+    const res = await api('/api/demo/upload-round3', { method: 'POST' });
+    $('ingestResult').style.display = 'block';
+    $('ingestResult').textContent = JSON.stringify(res, null, 2);
+    await loadAll(true);
+  });
+
+  $('bloodUploadForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData();
+    fd.append('file', $('bloodFile').files[0]);
+    const res = await api('/blood-samples', { method: 'POST', body: fd });
+    $('ingestResult').style.display = 'block';
+    $('ingestResult').textContent = JSON.stringify(res, null, 2);
+    await loadAll(true);
+  });
+
+  $('grassForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const payload = {
+      date_utc: `${state.selectedDate || '2026-07-18'}T09:00:00Z`,
+      pasture_id: 'PA1',
+      paddock_id: $('gmPad').value,
+      lat: parseFloat($('gmLat').value),
+      lon: parseFloat($('gmLon').value),
+      height_cm: parseFloat($('gmHeight').value),
+      method: 'sward_stick',
+      operator: 'mobile_user',
+    };
+    const res = await api('/grass-measurements', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    $('ingestResult').style.display = 'block';
+    $('ingestResult').textContent = JSON.stringify(res, null, 2);
+    await loadAudit();
+    await loadCloudInspect();
+  });
+
+  $('saveSettingsBtn').addEventListener('click', async () => {
+    $('saveSettingsBtn').disabled = true;
+    await api('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        risk_model: {
+          w_h: parseFloat($('cfg_wh').value),
+          w_w: parseFloat($('cfg_ww').value),
+          w_k: parseFloat($('cfg_wk').value),
+          h_ref: parseFloat($('cfg_href').value),
+          risk_high: parseFloat($('cfg_rhigh').value),
+        },
+        sheep_scoring: {
+          pcv_action: parseFloat($('cfg_pcvact').value),
+          rule_mode: $('cfg_mode').value,
+        },
+      }),
+    });
+    await loadAll(true);
+    $('saveSettingsBtn').disabled = false;
+  });
+
+  function activateTab(tabName) {
+    const btn = document.querySelector(`.tab[data-tab="${tabName}"]`);
+    const panel = $(`tab-${tabName}`);
+    if (!btn || !panel) return;
+    document.querySelectorAll('.tab').forEach((b) => b.classList.remove('active'));
+    document.querySelectorAll('.tab-panel').forEach((p) => p.classList.remove('active'));
+    btn.classList.add('active');
+    panel.classList.add('active');
+  }
+
+  // Boot
+  const urlTab = new URLSearchParams(window.location.search).get('tab');
+  if (urlTab) activateTab(urlTab);
+  refreshHealth();
+  loadAll(false).then(() => {
+    if (urlTab === 'flock' && state.animals.length) {
+      window._openSheep(state.animals[0].eid);
+    }
+  });
+})();

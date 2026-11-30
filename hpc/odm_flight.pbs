@@ -1,0 +1,19 @@
+#!/bin/bash
+#PBS -N odm_flight
+#PBS -l nodes=1:ppn=16
+#PBS -l mem=160gb
+#PBS -l walltime=08:00:00
+#PBS -q batch
+
+# RTU HPC "Rudens" Singularity + OpenDroneMap photogrammetry job (PDF Section 6.4)
+set -euo pipefail
+
+module load singularity
+
+DATA=${DATA:-/mnt/beegfs/smartpasture/flights}
+FLIGHT=${FLIGHT:-P01_2026-07-14}
+
+singularity run --bind "$DATA:/datasets" "$HOME/containers/odm.sif" \
+  --project-path /datasets "$FLIGHT" \
+  --dsm --dtm --orthophoto-resolution 2 --dem-resolution 5 \
+  --cog --max-concurrency 16

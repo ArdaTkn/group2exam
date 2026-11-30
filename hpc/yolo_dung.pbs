@@ -1,0 +1,23 @@
+#!/bin/bash
+#PBS -N yolo_dung
+#PBS -l nodes=1:ppn=8:gpus=1
+#PBS -l mem=64gb
+#PBS -l walltime=01:00:00
+#PBS -q gpu
+
+# Dependent GPU job for PyTorch + Ultralytics YOLO dung & sheep detection on orthomosaic
+set -euo pipefail
+
+module load singularity
+
+DATA=${DATA:-/mnt/beegfs/smartpasture/flights}
+FLIGHT=${FLIGHT:-P01_2026-07-14}
+
+singularity exec --nv --bind "$DATA:/datasets" "$HOME/containers/yolo.sif" \
+  python -c "
+print('Running tiled Ultralytics YOLO dung inference on /datasets/$FLIGHT/odm_orthophoto/odm_orthophoto.tif')
+# In production:
+# from ultralytics import YOLO
+# model = YOLO('/datasets/models/dung_yolo11.pt')
+# Tile 640x640 across orthomosaic -> export GeoJSON points in EPSG:3059
+"
