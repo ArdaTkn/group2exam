@@ -46,6 +46,79 @@
       <div class="kpi"><div class="k-lbl">Drone CHM RMSE (Target ≤ 2 cm)</div><div class="k-val mono" id="kRmse">—</div></div>
     </section>
 
+    <!-- Prominent Top Live Data Entry Bar -->
+    <section class="card quick-add" id="quickAddSection">
+      <div class="qa-head">
+        <div>
+          <h2>+ Live Data Entry <span class="hint">(Updates Map, 6 Charts &amp; Decisions Instantly)</span></h2>
+        </div>
+        <div class="qa-tabs" role="tablist">
+          <button type="button" class="qa-tab active" data-qa="blood">+ Blood Sample</button>
+          <button type="button" class="qa-tab" data-qa="grass">+ Grass Height</button>
+          <button type="button" class="qa-tab" data-qa="weather">+ Weather Day</button>
+          <button type="button" class="qa-tab" data-qa="grazing">+ Grazing Move</button>
+          <button type="button" class="qa-tab" data-qa="csv">CSV / Round 3 Demo</button>
+        </div>
+      </div>
+
+      <div class="qa-panel active" id="qa-blood">
+        <form id="singleBloodForm" class="inline-form">
+          <label>Sheep <select id="sbEid"></select></label>
+          <label>Date <input type="date" id="sbDate" value="2026-07-19" required></label>
+          <label>PCV (%) <input type="number" id="sbPcv" step="0.1" value="14.5" required></label>
+          <label>FEC (EPG) <input type="number" id="sbFec" step="50" value="3200"></label>
+          <label>FAMACHA <input type="number" id="sbFam" min="1" max="5" value="5"></label>
+          <label>Hb (g/L) <input type="number" id="sbHb" step="1" value="50"></label>
+          <button type="submit" class="btn primary">Add Blood Sample</button>
+        </form>
+      </div>
+
+      <div class="qa-panel" id="qa-grass">
+        <form id="grassForm" class="inline-form">
+          <label>Paddock <select id="gmPad"><option>P01</option><option selected>P02</option><option>P03</option><option>P04</option></select></label>
+          <label>Date <input type="date" id="gmDate" value="2026-07-18" required></label>
+          <label>Height (cm) <input type="number" id="gmHeight" step="0.1" value="3.2" required></label>
+          <label>Lat <input type="number" id="gmLat" step="0.000001" required></label>
+          <label>Lon <input type="number" id="gmLon" step="0.000001" required></label>
+          <button type="submit" class="btn primary">Add Grass Height</button>
+        </form>
+      </div>
+
+      <div class="qa-panel" id="qa-weather">
+        <form id="singleWeatherForm" class="inline-form">
+          <label>Date <input type="date" id="swDate" value="2026-07-19" required></label>
+          <label>Mean Temp (°C) <input type="number" id="swTemp" step="0.1" value="23.5" required></label>
+          <label>Rain (mm) <input type="number" id="swRain" step="0.1" value="14.0" required></label>
+          <label>Soil Moisture (%) <input type="number" id="swSm" step="0.5" value="34.0" required></label>
+          <button type="submit" class="btn primary">Add Weather Day</button>
+        </form>
+      </div>
+
+      <div class="qa-panel" id="qa-grazing">
+        <form id="singleGrazingForm" class="inline-form">
+          <label>To Paddock <select id="sgPad"><option>P01</option><option>P02</option><option>P03</option><option selected>P04</option></select></label>
+          <label>Head Count <input type="number" id="sgHeads" min="1" value="30" required></label>
+          <label>In Date <input type="date" id="sgIn" value="2026-07-19" required></label>
+          <label>Out Date <input type="date" id="sgOut" value="2026-07-26" required></label>
+          <button type="submit" class="btn primary">Add Grazing Move</button>
+        </form>
+      </div>
+
+      <div class="qa-panel" id="qa-csv">
+        <div class="inline-form" style="justify-content:space-between">
+          <div>
+            <button type="button" class="btn primary" id="demoRound3Btn">One-Click: Upload Round 3 Demo CSV (30 valid + 1 invalid row)</button>
+          </div>
+          <form id="bloodUploadForm" class="row-inline" style="margin-top:0">
+            <input type="file" id="bloodFile" accept=".csv" required>
+            <button type="submit" class="btn">Upload Custom Blood CSV</button>
+          </form>
+        </div>
+      </div>
+
+      <pre id="ingestResult" class="code-box" style="display:none;margin-top:8px"></pre>
+    </section>
+
     <!-- Map + Layer Controls -->
     <section class="card map-section">
       <div class="map-toolbar">
@@ -100,7 +173,7 @@
     <nav class="tabs" role="tablist">
       <button class="tab active" data-tab="decisions">1. Decisions (Spec 5.1–5.3)</button>
       <button class="tab" data-tab="flock">2. Flock &amp; Sheep Card (Spec 4.2)</button>
-      <button class="tab" data-tab="ingest">3. Add Data &amp; Validation (Spec 6.1)</button>
+      <button class="tab" data-tab="ingest">3. Validation Audit Log (Spec 6.1)</button>
       <button class="tab" data-tab="hypothesis">4. Hypothesis Test &amp; Settings (Spec 4.3)</button>
       <button class="tab" data-tab="cloud">5. Cloud &amp; HPC Architecture</button>
     </nav>
@@ -153,84 +226,23 @@
       </div>
     </section>
 
-    <!-- Tab 3: Live Ingest & Validation -->
+    <!-- Tab 3: Validation Audit Log -->
     <section class="tab-panel" id="tab-ingest">
-      <div class="split-2">
-        <div class="card stack-sm">
-          <h2>Interactive Data Entry (Updates Charts, Map &amp; Decisions Live)</h2>
-          <div class="callout">
-            <strong>Class Demo Batch Upload:</strong> Upload <code>blood_samples_round3_demo.csv</code> (30 valid sheep + 1 out-of-range row <code>pcv_pct=99.0</code>) to trigger validation audit logging, new decisions, and updated charts.
-            <div style="margin-top:8px">
-              <button type="button" class="btn primary" id="demoRound3Btn">Upload Round 3 Demo CSV</button>
-            </div>
+      <div class="card">
+        <div class="panel-head">
+          <div>
+            <h2>Ingestion Audit Log (Never Silently Drops Errors)</h2>
+            <p class="hint">Every upload and live entry from the "+ Live Data Entry" bar above is validated and recorded here.</p>
           </div>
-
-          <form id="singleBloodForm" class="upload-box">
-            <label><b>1. Add Blood Sample (D4/D7):</b></label>
-            <div class="form-grid">
-              <label>Sheep <select id="sbEid"></select></label>
-              <label>Sample Date <input type="date" id="sbDate" value="2026-07-19" required></label>
-              <label>PCV (%) <input type="number" id="sbPcv" step="0.1" value="14.5" required></label>
-              <label>FEC (EPG) <input type="number" id="sbFec" step="50" value="3200"></label>
-              <label>FAMACHA (1–5) <input type="number" id="sbFam" min="1" max="5" value="5"></label>
-              <label>Hb (g/L) <input type="number" id="sbHb" step="1" value="50"></label>
-            </div>
-            <button type="submit" class="btn primary sm" style="margin-top:8px">Add Blood Sample &amp; Recompute</button>
-          </form>
-
-          <form id="grassForm" class="upload-box">
-            <label><b>2. Add Grass Height Measurement (D2, Between Flights):</b></label>
-            <div class="form-grid">
-              <label>Paddock <select id="gmPad"><option>P01</option><option selected>P02</option><option>P03</option><option>P04</option></select></label>
-              <label>Date <input type="date" id="gmDate" value="2026-07-18" required></label>
-              <label>Height (cm) <input type="number" id="gmHeight" step="0.1" value="3.2" required></label>
-              <label>Lat / Lon <span style="display:flex;gap:4px"><input type="number" id="gmLat" step="0.000001" required><input type="number" id="gmLon" step="0.000001" required></span></label>
-            </div>
-            <button type="submit" class="btn primary sm" style="margin-top:8px">Add Grass Measurement &amp; Recompute</button>
-          </form>
-
-          <form id="singleWeatherForm" class="upload-box">
-            <label><b>3. Add Daily Weather (D3, TimescaleDB):</b></label>
-            <div class="form-grid">
-              <label>Date <input type="date" id="swDate" value="2026-07-19" required></label>
-              <label>Mean Temp (°C) <input type="number" id="swTemp" step="0.1" value="23.5" required></label>
-              <label>Rain (mm) <input type="number" id="swRain" step="0.1" value="14.0" required></label>
-              <label>Soil Moisture (%) <input type="number" id="swSm" step="0.5" value="34.0" required></label>
-            </div>
-            <button type="submit" class="btn primary sm" style="margin-top:8px">Add Weather Day &amp; Recompute</button>
-          </form>
-
-          <form id="singleGrazingForm" class="upload-box">
-            <label><b>4. Add Grazing Move (D6):</b></label>
-            <div class="form-grid">
-              <label>To Paddock <select id="sgPad"><option>P01</option><option>P02</option><option>P03</option><option selected>P04</option></select></label>
-              <label>Head Count <input type="number" id="sgHeads" min="1" value="30" required></label>
-              <label>In Date <input type="date" id="sgIn" value="2026-07-19" required></label>
-              <label>Out Date <input type="date" id="sgOut" value="2026-07-26" required></label>
-            </div>
-            <button type="submit" class="btn primary sm" style="margin-top:8px">Add Grazing Move &amp; Recompute</button>
-          </form>
-
-          <form id="bloodUploadForm" class="upload-box">
-            <label><b>Or Upload Custom Blood Tests CSV (D4/D7):</b></label>
-            <div class="row-inline">
-              <input type="file" id="bloodFile" accept=".csv" required>
-              <button type="submit" class="btn">Upload CSV</button>
-            </div>
-          </form>
-          <pre id="ingestResult" class="code-box" style="display:none"></pre>
+          <a href="#quickAddSection" class="btn sm primary">↑ Jump to Live Data Entry</a>
         </div>
-
-        <div class="card">
-          <h2>Ingestion Audit Log (Never Silently Drops Errors)</h2>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr><th>Time (UTC)</th><th>Dataset</th><th>File</th><th class="num">Total</th><th class="num">Accepted</th><th class="num">Rejected</th><th>Errors</th></tr>
-              </thead>
-              <tbody id="auditBody"></tbody>
-            </table>
-          </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Time (UTC)</th><th>Dataset</th><th>File</th><th class="num">Total</th><th class="num">Accepted</th><th class="num">Rejected</th><th>Errors</th></tr>
+            </thead>
+            <tbody id="auditBody"></tbody>
+          </table>
         </div>
       </div>
     </section>

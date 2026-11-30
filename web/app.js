@@ -769,6 +769,14 @@
   }
 
   // Event listeners
+  document.querySelectorAll('.qa-tab').forEach((btn) => btn.addEventListener('click', () => {
+    document.querySelectorAll('.qa-tab').forEach((b) => b.classList.remove('active'));
+    document.querySelectorAll('.qa-panel').forEach((p) => p.classList.remove('active'));
+    btn.classList.add('active');
+    const panel = $(`qa-${btn.dataset.qa}`);
+    if (panel) panel.classList.add('active');
+  }));
+
   document.querySelectorAll('.tab').forEach((btn) => btn.addEventListener('click', () => {
     activateTab(btn.dataset.tab);
   }));
