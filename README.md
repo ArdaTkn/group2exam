@@ -74,9 +74,3 @@ bash scripts/run_odm_local.sh
 
 ---
 
-## 5-Minute Live Class Demo Script
-1. **Architecture & Health (30s):** Point to the top bar badges (`PostGIS: OK`, `TimescaleDB: OK`, `MinIO S3: OK`, `TiTiler COG: OK`) and open **Tab 5 (Cloud & HPC Architecture)** to explain how raw drone imagery stays off the Cloud VM while only COGs (~5 GB/flight in production) and `10×10 m` PostGIS rows live in the cloud.
-2. **Drone COG + Risk Map (1 min):** Toggle **RGB Orthomosaic (COG)** and **Grass Height CHM (COG)** (served directly from MinIO via TiTiler HTTP range requests), switch between the two flights (`2026-06-20` vs `2026-07-14`), and click a `10×10 m` cell in `P03` near the water point to inspect $F_h..F_r$ and the 7-day forecast.
-3. **Decisions & Sheep Card (1 min):** Open **Tab 1 (Decisions)** to show `MOVE_GROUP` (`P03 → P04/P01`) and `REMOVE_FROM_FLOCK` with Spec 5.3 JSON payloads. Open **Tab 2 (Flock & Sheep Card)** and click an `action`/`critical` sheep to show its PCV curve and top 3 SHAP-style reasons.
-4. **Live Ingestion & Validation Audit (1.5 min):** Open **Tab 3 (Live Ingest & Validation)** and click **Upload Round 3 Demo CSV**. Show that 30 valid rows are accepted and **1 invalid row (`pcv_pct = 99.0`) is caught and logged in `ingestion_audit`** instead of being silently dropped—while new `REMOVE_FROM_FLOCK` alerts appear immediately.
-5. **Hypothesis Test & Configurability (1 min):** Open **Tab 4** to show $\beta_h$ and its 95% CI, adjust `w_h` or `H_ref`, click **Save & Recompute**, and highlight `hpc/submit_chain.sh` as the exact path to scale from this 8 ha PoC to 50 ha / 3 pastures on RTU HPC "Rudens".
